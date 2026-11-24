@@ -124,8 +124,8 @@ exports.createRewardBatchDownload = async (req, res) => {
   }
   if (queue) {
     try {
-      // The stable job ID deduplicates clicks across app instances. Failed or
-      // expired completed jobs are removed so a retry gets a fresh archive.
+      // Give each request its own ID so its progress and cancellation stay
+      // isolated from downloads started on other devices.
       const job = await enqueueRewardBatchZip(
         queue,
         batchId,

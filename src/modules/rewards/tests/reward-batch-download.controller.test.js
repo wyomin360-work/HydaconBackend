@@ -9,6 +9,7 @@ jest.mock("../reward-batch-download.queue", () => ({
   hasConfiguredSharedQueue: jest.fn(),
   getRewardBatchDownloadJob: jest.fn(),
   startInlineRewardBatchDownload: jest.fn(),
+  cancelRewardBatchDownload: jest.fn(),
 }));
 
 const controller = require("../rewards.controller");
@@ -77,7 +78,7 @@ describe("reward batch download controller", () => {
     });
   });
 
-  it("includes the stable job ID in every status response", async () => {
+  it("includes the requested job ID in every status response", async () => {
     downloadQueue.hasConfiguredSharedQueue.mockReturnValue(false);
     downloadQueue.getRewardBatchDownloadJob.mockResolvedValue({
       state: "active",
@@ -128,7 +129,7 @@ describe("reward batch download controller", () => {
       },
       expect.objectContaining({
         attempts: 2,
-        jobId: expect.stringMatching(/^batchzip-[a-f0-9]{64}$/),
+        jobId: expect.stringMatching(/^batchzip-[0-9a-f-]{36}$/),
       }),
     );
     expect(archiveService.createRewardBatchArchive).not.toHaveBeenCalled();
@@ -139,125 +140,61 @@ describe("reward batch download controller", () => {
     });
   });
 
-  it("uses the same queue job for repeated requests for the same batch", async () => {
-    const jobs = new Map();
-    const add = jest.fn().mockImplementation(async (name, data, options) => {
-      const job = {
-        id: options.jobId,
-        getState: jest.fn().mockResolvedValue("active"),
-      };
-      jobs.set(options.jobId, job);
-      return job;
-    });
-    const getJob = jest
-      .fn()
-      .mockImplementation(async (jobId) => jobs.get(jobId) || null);
-    downloadQueue.getRewardBatchDownloadQueue.mockReturnValue({ add, getJob });
+  it("creates distinct job IDs for identical requests from different devices", async () => {
+    const add = jest.fn().mockImplementation(async (_name, _data, options) => ({
+      id: options.jobId,
+    }));
+    downloadQueue.getRewardBatchDownloadQueue.mockReturnValue({ add });
     const request = {
       params: { batchId: "64c76dce4b8e9ca5ce208c61" },
       body: {
         rewardIds: ["64c76dce4b8e9ca5ce208c62", "64c76dce4b8e9ca5ce208c63"],
       },
     };
+    const firstResponse = response();
+    const secondResponse = response();
 
-    await controller.createRewardBatchDownload(request, response());
+    await controller.createRewardBatchDownload(request, firstResponse);
     await controller.createRewardBatchDownload(
-      {
-        ...request,
-        body: { rewardIds: [...request.body.rewardIds].reverse() },
-      },
-      response(),
+      request,
+      secondResponse,
     );
 
-    expect(add).toHaveBeenCalledTimes(1);
-    expect(getJob).toHaveBeenCalledTimes(2);
-  });
-
-  it("replaces failed queue jobs so users can retry a failed ZIP", async () => {
-    const failedJob = {
-      id: "old-job",
-      getState: jest.fn().mockResolvedValue("failed"),
-      remove: jest.fn().mockResolvedValue(undefined),
-    };
-    const add = jest.fn().mockResolvedValue({ id: "new-job" });
-    const getJob = jest
-      .fn()
-      .mockResolvedValueOnce(failedJob)
-      .mockResolvedValueOnce(null);
-    downloadQueue.getRewardBatchDownloadQueue.mockReturnValue({ add, getJob });
-
-    const res = response();
-    await controller.createRewardBatchDownload(
-      { params: { batchId: "64c76dce4b8e9ca5ce208c61" } },
-      res,
-    );
-
-    expect(failedJob.remove).toHaveBeenCalledTimes(1);
-    expect(add).toHaveBeenCalledTimes(1);
-    expect(res.json).toHaveBeenCalledWith({
+    expect(add).toHaveBeenCalledTimes(2);
+    const firstJobId = add.mock.calls[0][2].jobId;
+    const secondJobId = add.mock.calls[1][2].jobId;
+    expect(firstJobId).toMatch(/^batchzip-[0-9a-f-]{36}$/);
+    expect(secondJobId).toMatch(/^batchzip-[0-9a-f-]{36}$/);
+    expect(secondJobId).not.toBe(firstJobId);
+    expect(firstResponse.json).toHaveBeenCalledWith({
       status: "success",
-      data: { data: { status: "processing", jobId: "new-job" } },
+      data: { data: { status: "processing", jobId: firstJobId } },
+    });
+    expect(secondResponse.json).toHaveBeenCalledWith({
+      status: "success",
+      data: { data: { status: "processing", jobId: secondJobId } },
     });
   });
 
-  it("replaces completed jobs when their saved download URL is nearing expiry", async () => {
-    const staleJob = {
-      id: "stale-job",
-      finishedOn: Date.now() - 55 * 60 * 1000,
-      getState: jest.fn().mockResolvedValue("completed"),
-      remove: jest.fn().mockResolvedValue(undefined),
-    };
-    const add = jest.fn().mockResolvedValue({ id: "fresh-job" });
-    const getJob = jest
-      .fn()
-      .mockResolvedValueOnce(staleJob)
-      .mockResolvedValueOnce(null);
-    downloadQueue.getRewardBatchDownloadQueue.mockReturnValue({ add, getJob });
-
-    const res = response();
-    await controller.createRewardBatchDownload(
-      { params: { batchId: "64c76dce4b8e9ca5ce208c61" } },
-      res,
-    );
-
-    expect(staleJob.remove).toHaveBeenCalledTimes(1);
-    expect(add).toHaveBeenCalledTimes(1);
-    expect(res.json).toHaveBeenCalledWith({
-      status: "success",
-      data: { data: { status: "processing", jobId: "fresh-job" } },
+  it("cancels only the job ID supplied by that device", async () => {
+    downloadQueue.getRewardBatchDownloadQueue.mockReturnValue({});
+    downloadQueue.hasConfiguredSharedQueue.mockReturnValue(false);
+    downloadQueue.cancelRewardBatchDownload.mockResolvedValue({
+      state: "cancelled",
     });
-  });
-
-  it("rebuilds a recently completed ZIP when its cached S3 object is missing", async () => {
-    archiveService.isRewardBatchArchiveAvailable.mockResolvedValueOnce(false);
-    const staleJob = {
-      id: "stale-job",
-      finishedOn: Date.now() - 1000,
-      returnvalue: { s3Key: "reward-batch-downloads/missing.zip" },
-      getState: jest.fn().mockResolvedValue("completed"),
-      remove: jest.fn().mockResolvedValue(undefined),
-    };
-    const add = jest.fn().mockResolvedValue({ id: "fresh-job" });
-    const getJob = jest
-      .fn()
-      .mockResolvedValueOnce(staleJob)
-      .mockResolvedValueOnce(null);
-    downloadQueue.getRewardBatchDownloadQueue.mockReturnValue({ add, getJob });
-
     const res = response();
-    await controller.createRewardBatchDownload(
-      { params: { batchId: "64c76dce4b8e9ca5ce208c61" } },
+
+    await controller.cancelRewardBatchDownload(
+      { params: { jobId: "batchzip-device-one" } },
       res,
     );
 
-    expect(archiveService.isRewardBatchArchiveAvailable).toHaveBeenCalledWith(
-      staleJob.returnvalue,
+    expect(downloadQueue.cancelRewardBatchDownload).toHaveBeenCalledWith(
+      "batchzip-device-one",
     );
-    expect(staleJob.remove).toHaveBeenCalledTimes(1);
-    expect(add).toHaveBeenCalledTimes(1);
     expect(res.json).toHaveBeenCalledWith({
       status: "success",
-      data: { data: { status: "processing", jobId: "fresh-job" } },
+      data: { data: { status: "cancelled", jobId: "batchzip-device-one" } },
     });
   });
 });

@@ -21,6 +21,7 @@ const {
 const {
   startInlineRewardBatchDownload,
   getRewardBatchDownloadJob,
+  cancelRewardBatchDownload,
 } = require("../reward-batch-download.queue");
 
 describe("Mongo-backed inline reward ZIP jobs", () => {
@@ -120,7 +121,62 @@ describe("Mongo-backed inline reward ZIP jobs", () => {
     });
   });
 
-  it("reuses an active inline job so repeat clicks cannot start another ZIP", async () => {
+  it("cancels only the inline job identified by the supplied job ID", async () => {
+    const jobId = "64c76dce4b8e9ca5ce208c61";
+    const lean = jest.fn().mockResolvedValue({ state: "cancelled" });
+    RewardBatchDownloadJob.findOneAndUpdate.mockReturnValue({ lean });
+
+    await expect(cancelRewardBatchDownload(jobId)).resolves.toEqual({
+      state: "cancelled",
+    });
+
+    expect(RewardBatchDownloadJob.findOneAndUpdate).toHaveBeenCalledWith(
+      { _id: jobId, state: "active" },
+      expect.objectContaining({
+        $set: expect.objectContaining({ state: "cancelled" }),
+      }),
+      { new: true },
+    );
+  });
+
+  it("creates distinct inline jobs for identical requests", async () => {
+    RewardBatchDownloadJob.create
+      .mockResolvedValueOnce({
+        _id: "64c76dce4b8e9ca5ce208c61",
+        batchId: "64c76dce4b8e9ca5ce208c62",
+        rewardIds: [],
+        leaseOwner: "worker-1",
+        toObject() {
+          return this;
+        },
+      })
+      .mockResolvedValueOnce({
+        _id: "64c76dce4b8e9ca5ce208c63",
+        batchId: "64c76dce4b8e9ca5ce208c62",
+        rewardIds: [],
+        leaseOwner: "worker-2",
+        toObject() {
+          return this;
+        },
+      });
+
+    const firstJobId = await startInlineRewardBatchDownload(
+      "64c76dce4b8e9ca5ce208c62",
+    );
+    const secondJobId = await startInlineRewardBatchDownload(
+      "64c76dce4b8e9ca5ce208c62",
+    );
+
+    const firstRequestKey = RewardBatchDownloadJob.create.mock.calls[0][0]
+      .requestKey;
+    const secondRequestKey = RewardBatchDownloadJob.create.mock.calls[1][0]
+      .requestKey;
+    expect(firstJobId).not.toBe(secondJobId);
+    expect(firstRequestKey).not.toBe(secondRequestKey);
+    expect(RewardBatchDownloadJob.create).toHaveBeenCalledTimes(2);
+  });
+
+  it("reuses an active inline job only when resuming its original request key", async () => {
     RewardBatchDownloadJob.findOne.mockResolvedValue({
       _id: "64c76dce4b8e9ca5ce208c61",
       state: "active",
@@ -129,8 +185,14 @@ describe("Mongo-backed inline reward ZIP jobs", () => {
 
     const jobId = await startInlineRewardBatchDownload(
       "64c76dce4b8e9ca5ce208c62",
+      null,
+      "jpeg",
+      "original-request-key",
     );
 
+    expect(RewardBatchDownloadJob.findOne).toHaveBeenCalledWith({
+      requestKey: "original-request-key",
+    });
     expect(jobId).toBe("64c76dce4b8e9ca5ce208c61");
     expect(RewardBatchDownloadJob.create).not.toHaveBeenCalled();
     expect(createRewardBatchArchive).not.toHaveBeenCalled();
