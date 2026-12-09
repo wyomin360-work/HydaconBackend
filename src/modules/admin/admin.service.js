@@ -312,7 +312,7 @@ async function login(adminData) {
   if (!existingAdmin) sendFailResponse("Invalid Data");
 
   const isSamePassword = await compareHash(password, existingAdmin.password);
-  if (!isSamePassword) sendFailResponse("PassWord mismatch");
+  if (!isSamePassword) sendFailResponse("Password mismatch");
 
   const { accessToken, refreshToken } =
     await generateAndSaveToken(existingAdmin);

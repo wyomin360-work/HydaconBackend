@@ -176,7 +176,7 @@ async function login(userData) {
   }
 
   const isSamePassword = await compareHash(password, userExist.password);
-  if (!isSamePassword) sendFailResponse("PassWord mismatch");
+  if (!isSamePassword) sendFailResponse("Password mismatch");
 
   const { accessToken, refreshToken } = await generateAndSaveToken(userExist);
 
